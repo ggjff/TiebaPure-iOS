@@ -1,0 +1,72 @@
+name: Build TiebaPure IPA
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "apps.json"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Package unsigned IPA
+        run: bash scripts/package-unsigned-ipa.sh
+
+      - name: Publish release and update SideStore source
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -nE 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"?([0-9.]+)"?.*/\1/p' project.yml | head -1)
+          BUILD=$(sed -nE 's/^[[:space:]]*CURRENT_PROJECT_VERSION:[[:space:]]*"?([0-9]+)"?.*/\1/p' project.yml | head -1)
+          TAG="v${VERSION}-icon.${{ github.run_number }}"
+          IPA="build/TiebaPure-unsigned.ipa"
+          SIZE=$(stat -f%z "$IPA")
+          DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/TiebaPure-unsigned.ipa"
+          gh release create "$TAG" "$IPA" \
+            --title "TiebaPure ${VERSION} (TiebaArc icon)" \
+            --notes "Fork build with TiebaArc app icon (light/dark/tinted). Upstream: infinityf4p/TiebaPure-iOS, GPL-3.0."
+          python3 - "$VERSION" "$BUILD" "$SIZE" "$DATE" "$URL" <<'PY'
+          import json, sys
+          version, build, size, date, url = sys.argv[1:6]
+          with open("apps.json") as f:
+              data = json.load(f)
+          app = data["apps"][0]
+          app["version"] = version
+          app["buildVersion"] = build
+          app["versionDate"] = date
+          app["downloadURL"] = url
+          app["size"] = int(size)
+          app["versions"] = [{
+              "version": version,
+              "buildVersion": build,
+              "date": date,
+              "downloadURL": url,
+              "size": int(size),
+          }]
+          with open("apps.json", "w") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apps.json
+          git commit -m "Update SideStore source to ${TAG} [skip ci]"
+          git push
